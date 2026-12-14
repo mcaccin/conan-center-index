@@ -1,43 +1,72 @@
-# Checks the musym/0.1.0 ConanCenter recipe and musym's own test suite with the oldest Apple Clang 17 (Xcode 16.3),
-# Xcode 16.4, and checks that Apple Clang 16 (Xcode 16.2) is rejected.
+# Checks the musym/0.1.0 ConanCenter recipe with the oldest Apple Clang 17 (Xcode 16.3) and Xcode 16.4, checks that
+# Apple Clang 16 (Xcode 16.2) is rejected, and runs musym's own tests with Xcode 16.3. Not intended for upstream.
 name: apple-clang-17
 on: [push, workflow_dispatch]
 
 env:
   MUSYM_URL: https://github.com/tensordyne-ai/musym/archive/refs/tags/v0.1.0.tar.gz
   MUSYM_SHA256: 0e65f0ce0472d98b27a51f6c1b0087b86d112a59e701c036ffa6ad2548aabe60
+  XCODE_16_2: /Applications/Xcode_16.2.app/Contents/Developer
+  XCODE_16_3: /Applications/Xcode_16.3.app/Contents/Developer
+  XCODE_16_4: /Applications/Xcode_16.4.app/Contents/Developer
 
 jobs:
-  recipe:
-    name: recipe, Xcode ${{ matrix.xcode }}, ${{ matrix.build_type }}, ${{ matrix.with_int }}${{ matrix.shared && ', shared deps' || '' }}
+  recipe-xcode-16-3:
+    name: recipe, Xcode 16.3
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { xcode: "16.3", build_type: Release, with_int: gmp, shared: false }
-          - { xcode: "16.3", build_type: Debug, with_int: imath-32, shared: false }
-          - { xcode: "16.3", build_type: Release, with_int: imath-32, shared: true }
-          - { xcode: "16.4", build_type: Release, with_int: gmp, shared: false }
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
-      - run: clang++ --version && xcrun --show-sdk-version && sw_vers -productVersion
-      - run: pipx install conan==2.35.0 && conan profile detect && cat "$(conan profile path default)"
-      - name: conan create
+      - run: pipx install conan==2.35.0
+      - name: Toolchain
         run: |
-          args=(-s compiler.cppstd=23 -s "build_type=${{ matrix.build_type }}" -o "isl/*:with_int=${{ matrix.with_int }}" --build=missing)
-          if [ "${{ matrix.shared }}" = true ]; then args+=(-o '*/*:shared=True'); fi
-          conan create recipes/musym/all --version 0.1.0 "${args[@]}"
+          export DEVELOPER_DIR=$XCODE_16_3
+          clang++ --version; xcrun --show-sdk-version; sw_vers -productVersion
+          conan profile detect && cat "$(conan profile path default)"
+      - name: Release, gmp
+        run: DEVELOPER_DIR=$XCODE_16_3 conan create recipes/musym/all --version 0.1.0 -s compiler.cppstd=23 -o "isl/*:with_int=gmp" --build=missing
+      - name: Debug, imath-32
+        if: success() || failure()
+        run: DEVELOPER_DIR=$XCODE_16_3 conan create recipes/musym/all --version 0.1.0 -s compiler.cppstd=23 -s build_type=Debug -o "isl/*:with_int=imath-32" --build=missing
+      - name: Release, imath-32, shared dependencies
+        if: success() || failure()
+        run: DEVELOPER_DIR=$XCODE_16_3 conan create recipes/musym/all --version 0.1.0 -s compiler.cppstd=23 -o "isl/*:with_int=imath-32" -o "*/*:shared=True" --build=missing
+
+  other-xcodes:
+    name: recipe, Xcode 16.4; Xcode 16.2 rejected
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx install conan==2.35.0
+      - name: Xcode 16.4, Release, gmp
+        run: |
+          export DEVELOPER_DIR=$XCODE_16_4
+          clang++ --version
+          conan profile detect --name xcode-16-4
+          conan create recipes/musym/all --version 0.1.0 -pr:a xcode-16-4 -s compiler.cppstd=23 -o "isl/*:with_int=gmp" --build=missing
+      - name: Xcode 16.2, the recipe rejects apple-clang 16
+        if: success() || failure()
+        run: |
+          export DEVELOPER_DIR=$XCODE_16_2
+          clang++ --version
+          conan profile detect --name xcode-16-2 && grep compiler.version "$(conan profile path xcode-16-2)"
+          if conan create recipes/musym/all --version 0.1.0 -pr:a xcode-16-2 -s compiler.cppstd=23 --build=missing > create.log 2>&1; then
+            echo "conan create unexpectedly succeeded"; exit 1
+          fi
+          grep "requires apple-clang 17 or later" create.log
+      - name: Xcode 16.2, musym's own configure check fails
+        if: success() || failure()
+        run: |
+          export DEVELOPER_DIR=$XCODE_16_2
+          curl -sSLf -o musym.tar.gz "$MUSYM_URL" && echo "$MUSYM_SHA256  musym.tar.gz" | shasum -a 256 -c
+          mkdir src && tar -xzf musym.tar.gz -C src --strip-components=1
+          if cmake -S src -B build -DMUSYM_BUILD_TESTS=OFF > configure.log 2>&1; then
+            echo "configure unexpectedly passed the C++23 check"; cat configure.log; exit 1
+          fi
+          grep -A2 "requires C++23 explicit object parameters" configure.log
 
   upstream-tests:
-    name: musym tests, Xcode 16.3, ${{ matrix.with_int }}
+    name: musym tests, Xcode 16.3
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        with_int: [gmp, imath-32]
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.3.app/Contents/Developer
     steps:
@@ -45,38 +74,34 @@ jobs:
       - run: pipx install conan==2.35.0 && conan profile detect
       - name: Fetch the v0.1.0 archive
         run: |
-          curl -sSLf -o musym.tar.gz "$MUSYM_URL"
-          echo "$MUSYM_SHA256  musym.tar.gz" | shasum -a 256 -c
+          curl -sSLf -o musym.tar.gz "$MUSYM_URL" && echo "$MUSYM_SHA256  musym.tar.gz" | shasum -a 256 -c
           mkdir src && tar -xzf musym.tar.gz -C src --strip-components=1
-      - name: Dependencies
+      - name: Dependencies for both ISL backends
         run: |
           printf '[requires]\nfmt/12.2.1\nisl/0.28\ncatch2/3.16.1\n[generators]\nCMakeDeps\nCMakeToolchain\n' > conanfile.txt
-          conan install . -s compiler.cppstd=23 -o "isl/*:with_int=${{ matrix.with_int }}" --build=missing --output-folder=deps
-      - run: cmake -S src -B build -DCMAKE_TOOLCHAIN_FILE="$PWD/deps/conan_toolchain.cmake" -DCMAKE_BUILD_TYPE=Release
-      - run: cmake --build build -j "$(sysctl -n hw.ncpu)"
-      - run: ctest --test-dir build -j "$(sysctl -n hw.ncpu)" --output-on-failure
-
-  apple-clang-16:
-    name: Xcode 16.2 (Apple Clang 16) is rejected
-    runs-on: macos-15
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
-    steps:
-      - uses: actions/checkout@v4
-      - run: clang++ --version
-      - run: pipx install conan==2.35.0 && conan profile detect
-      - name: The recipe rejects apple-clang 16
+          for b in gmp imath-32; do conan install . -s compiler.cppstd=23 -o "isl/*:with_int=$b" --build=missing --output-folder=deps-$b; done
+      - name: Default flags, keep going past errors; list them; run the core tests
+        if: success() || failure()
         run: |
-          if conan create recipes/musym/all --version 0.1.0 -s compiler.cppstd=23 --build=missing > create.log 2>&1; then
-            echo "conan create unexpectedly succeeded"; exit 1
-          fi
-          grep "requires apple-clang 17 or later" create.log
-      - name: musym's own configure check fails, so 17 is the real floor
+          cmake -S src -B build -DCMAKE_TOOLCHAIN_FILE="$PWD/deps-gmp/conan_toolchain.cmake" -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j "$(sysctl -n hw.ncpu)" -- -k > build.log 2>&1 || true
+          echo "--- compile errors with default flags:"; grep -E 'error:' build.log | sort | uniq -c || true
+          echo "--- built:"; find build -name 'libmusym*.dylib' -o -name 'musym-core-test' -o -name 'musym-test' | sort
+          ./build/test/core/musym-core-test
+      - name: Full suite with libc++'s experimental features enabled (std::jthread), both backends
+        if: success() || failure()
         run: |
-          curl -sSLf -o musym.tar.gz "$MUSYM_URL"
-          echo "$MUSYM_SHA256  musym.tar.gz" | shasum -a 256 -c
-          mkdir src && tar -xzf musym.tar.gz -C src --strip-components=1
-          if cmake -S src -B build -DMUSYM_BUILD_TESTS=OFF > configure.log 2>&1; then
-            echo "configure unexpectedly passed the C++23 check"; cat configure.log; exit 1
-          fi
-          grep -A2 "requires C++23 explicit object parameters" configure.log
+          N=$(sysctl -n hw.ncpu); rc=0
+          build() { # <backend> <flags>: configure and build into build-<backend>
+            rm -rf "build-$1"
+            cmake -S src -B "build-$1" -DCMAKE_TOOLCHAIN_FILE="$PWD/deps-$1/conan_toolchain.cmake" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS=$2" > /dev/null && cmake --build "build-$1" -j "$N" > "build-$1.log" 2>&1
+          }
+          for b in gmp imath-32; do
+            if build $b -fexperimental-library; then flags=-fexperimental-library
+            elif build $b -D_LIBCPP_ENABLE_EXPERIMENTAL; then flags=-D_LIBCPP_ENABLE_EXPERIMENTAL
+            else echo "::error::$b: test suite does not build"; grep -E 'error' "build-$b.log" | head -20; rc=1; continue; fi
+            echo "=== $b ($flags)"
+            if ctest --test-dir "build-$b" -j "$N" --output-on-failure > "ctest-$b.log" 2>&1; then tail -n 3 "ctest-$b.log"
+            else rc=1; grep -E 'Failed|tests passed' "ctest-$b.log" | head -40; fi
+          done
+          exit $rc
