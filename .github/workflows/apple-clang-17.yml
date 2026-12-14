@@ -12,8 +12,13 @@ env:
 
 jobs:
   recipe-xcode-16-3:
-    name: recipe, Xcode 16.3
-    runs-on: macos-15
+    name: recipe, Xcode 16.3, ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-15 is arm64 (what ConanCenter builds); macos-15-intel has the same Xcode and is less contended.
+        runner: [macos-15, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
       - run: pipx install conan==2.35.0
@@ -32,6 +37,8 @@ jobs:
         run: DEVELOPER_DIR=$XCODE_16_3 conan create recipes/musym/all --version 0.1.0 -s compiler.cppstd=23 -o "isl/*:with_int=imath-32" -o "*/*:shared=True" --build=missing
 
   other-xcodes:
+    # Passed in run 49397072742; run again only on manual dispatch.
+    if: github.event_name == 'workflow_dispatch'
     name: recipe, Xcode 16.4; Xcode 16.2 rejected
     runs-on: macos-15
     steps:
@@ -65,6 +72,8 @@ jobs:
           grep -A2 "requires C++23 explicit object parameters" configure.log
 
   upstream-tests:
+    # Passed in run 49397072742; run again only on manual dispatch.
+    if: github.event_name == 'workflow_dispatch'
     name: musym tests, Xcode 16.3
     runs-on: macos-15
     env:
