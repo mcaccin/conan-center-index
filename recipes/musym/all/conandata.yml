@@ -1,0 +1,4 @@
+sources:
+  "0.1.0":
+    url: "https://github.com/tensordyne-ai/musym/archive/refs/tags/v0.1.0.tar.gz"
+    sha256: "0e65f0ce0472d98b27a51f6c1b0087b86d112a59e701c036ffa6ad2548aabe60"
