@@ -1,5 +1,6 @@
 # Checks the musym/0.1.0 ConanCenter recipe with the oldest Apple Clang 17 (Xcode 16.3) and Xcode 16.4, checks that
-# Apple Clang 16 (Xcode 16.2) is rejected, and runs musym's own tests with Xcode 16.3. Not intended for upstream.
+# Apple Clang 16 (Xcode 16.2) is rejected, and runs musym's own tests with Xcode 16.3 and 16.4, with a proposed
+# std::jthread configure check patched into v0.1.0's test/lib/CMakeLists.txt. Not intended for upstream.
 name: apple-clang-17
 on: [push, workflow_dispatch]
 
@@ -12,6 +13,8 @@ env:
 
 jobs:
   recipe-xcode-16-3:
+    # Passed on macos-15-intel in run 49406352586; run again only on manual dispatch.
+    if: github.event_name == 'workflow_dispatch'
     name: recipe, Xcode 16.3, ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -72,45 +75,69 @@ jobs:
           grep -A2 "requires C++23 explicit object parameters" configure.log
 
   upstream-tests:
-    # Passed in run 49397072742; run again only on manual dispatch.
-    if: github.event_name == 'workflow_dispatch'
-    name: musym tests, Xcode 16.3
-    runs-on: macos-15
+    name: musym tests with the jthread check, ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-15 (arm64) is often short of runners; macos-15-intel has the same Xcodes.
+        runner: [macos-15, macos-15-intel]
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.3.app/Contents/Developer
     steps:
-      - run: clang++ --version
+      - run: clang++ --version; cmake --version | head -1
       - run: pipx install conan==2.35.0 && conan profile detect
       - name: Fetch the v0.1.0 archive
         run: |
           curl -sSLf -o musym.tar.gz "$MUSYM_URL" && echo "$MUSYM_SHA256  musym.tar.gz" | shasum -a 256 -c
           mkdir src && tar -xzf musym.tar.gz -C src --strip-components=1
+      - name: Patch test/lib/CMakeLists.txt with the std::jthread configure check
+        run: |
+          cat > jthread.cmake <<'EOF'
+          # The tests use std::jthread, which libc++ before 20 (Apple Clang 17, Clang 19 with libc++) provides only with its
+          # experimental features.
+          include(CheckCXXSourceCompiles)
+          block()
+          set(CMAKE_CXX_STANDARD 23)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          check_cxx_source_compiles("#include <thread>\nint main() { std::jthread Thread { [] {} }; }" MUSYM_HAVE_JTHREAD)
+          endblock()
+          if(NOT MUSYM_HAVE_JTHREAD)
+              target_compile_options(musym_test PRIVATE -fexperimental-library)
+              target_link_options(musym_test PRIVATE -fexperimental-library)
+          endif()
+          EOF
+          anchor='target_include_directories(musym_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../lib)'
+          test "$(grep -cxF "$anchor" src/test/lib/CMakeLists.txt)" = 1
+          awk -v anchor="$anchor" -v block=jthread.cmake '{ print } $0 == anchor { while ((getline l < block) > 0) print l }' \
+            src/test/lib/CMakeLists.txt > CMakeLists.patched && mv CMakeLists.patched src/test/lib/CMakeLists.txt
+          sed -n '/^target_include_directories(musym_test/,/^endif()/p' src/test/lib/CMakeLists.txt
       - name: Dependencies for both ISL backends
         run: |
           printf '[requires]\nfmt/12.2.1\nisl/0.28\ncatch2/3.16.1\n[generators]\nCMakeDeps\nCMakeToolchain\n' > conanfile.txt
           for b in gmp imath-32; do conan install . -s compiler.cppstd=23 -o "isl/*:with_int=$b" --build=missing --output-folder=deps-$b; done
-      - name: Default flags, keep going past errors; list them; run the core tests
-        if: success() || failure()
-        run: |
-          cmake -S src -B build -DCMAKE_TOOLCHAIN_FILE="$PWD/deps-gmp/conan_toolchain.cmake" -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j "$(sysctl -n hw.ncpu)" -- -k > build.log 2>&1 || true
-          echo "--- compile errors with default flags:"; grep -E 'error:' build.log | sort | uniq -c || true
-          echo "--- built:"; find build -name 'libmusym*.dylib' -o -name 'musym-core-test' -o -name 'musym-test' | sort
-          ./build/test/core/musym-core-test
-      - name: Full suite with libc++'s experimental features enabled (std::jthread), both backends
-        if: success() || failure()
+      - name: Configure, build and test with default flags; Xcode 16.3 and 16.4, both backends
         run: |
           N=$(sysctl -n hw.ncpu); rc=0
-          build() { # <backend> <flags>: configure and build into build-<backend>
-            rm -rf "build-$1"
-            cmake -S src -B "build-$1" -DCMAKE_TOOLCHAIN_FILE="$PWD/deps-$1/conan_toolchain.cmake" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS=$2" > /dev/null && cmake --build "build-$1" -j "$N" > "build-$1.log" 2>&1
-          }
-          for b in gmp imath-32; do
-            if build $b -fexperimental-library; then flags=-fexperimental-library
-            elif build $b -D_LIBCPP_ENABLE_EXPERIMENTAL; then flags=-D_LIBCPP_ENABLE_EXPERIMENTAL
-            else echo "::error::$b: test suite does not build"; grep -E 'error' "build-$b.log" | head -20; rc=1; continue; fi
-            echo "=== $b ($flags)"
-            if ctest --test-dir "build-$b" -j "$N" --output-on-failure > "ctest-$b.log" 2>&1; then tail -n 3 "ctest-$b.log"
-            else rc=1; grep -E 'Failed|tests passed' "ctest-$b.log" | head -40; fi
+          for x in 16.3 16.4; do
+            export DEVELOPER_DIR=/Applications/Xcode_$x.app/Contents/Developer
+            for b in imath-32 gmp; do
+              d=build-$x-$b; echo "=================== Xcode $x, $b"
+              if ! cmake -G "Unix Makefiles" -S src -B $d -DCMAKE_TOOLCHAIN_FILE="$PWD/deps-$b/conan_toolchain.cmake" \
+                  -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON > $d.configure.log 2>&1; then
+                echo "::error::Xcode $x, $b: configure failed"; tail -30 $d.configure.log; rc=1; continue
+              fi
+              grep -E 'CXX compiler identification|MUSYM_HAVE_JTHREAD' $d.configure.log
+              if ! cmake --build $d -j "$N" > $d.build.log 2>&1; then
+                echo "::error::Xcode $x, $b: build failed"; grep -m1 -B2 -A8 'error:' $d.build.log; rc=1; continue
+              fi
+              echo "--- compile command for HighEffortTest.cpp:"
+              python3 -c 'import json,sys; print(next(c.get("command") or " ".join(c["arguments"]) for c in json.load(open(sys.argv[1])) if c["file"].endswith("test/lib/HighEffortTest.cpp")))' $d/compile_commands.json  || true
+              echo "--- link command for musym-test:"; cat $d/test/lib/CMakeFiles/musym_test.dir/link.txt || true
+              echo "--- -fexperimental-library on the HighEffortTest.cpp compile command: $(python3 -c 'import json,sys; print(any("-fexperimental-library" in (c.get("command") or " ".join(c["arguments"])) for c in json.load(open(sys.argv[1])) if c["file"].endswith("test/lib/HighEffortTest.cpp")))' $d/compile_commands.json)"
+              echo "--- -fexperimental-library on the musym-test link command: $(grep -q -- -fexperimental-library $d/test/lib/CMakeFiles/musym_test.dir/link.txt && echo True || echo False)"
+              if ctest --test-dir $d -j "$N" --output-on-failure > $d.ctest.log 2>&1; then tail -n 3 $d.ctest.log
+              else echo "::error::Xcode $x, $b: ctest failed"; grep -E 'Failed|tests passed|Not Run' $d.ctest.log | head -40; rc=1; fi
+            done
           done
           exit $rc
